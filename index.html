@@ -1,0 +1,949 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>DEFENDER</title>
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<style>
+  html,body{margin:0;height:100%;background:#000;display:flex;align-items:center;justify-content:center;overflow:hidden}
+  canvas{background:#000;width:min(98vw,calc(96vh * 1.5));height:auto;box-shadow:0 0 60px rgba(40,80,160,.35);border-radius:4px}
+</style>
+</head>
+<body>
+<canvas id="game" width="960" height="640"></canvas>
+<script>
+'use strict';
+/* ============================== DEFENDER ==============================
+   Classic arcade defender: protect the humanoids from abduction.
+   Includes hyperspace teleport (T) - risky, like the original.
+   ====================================================================== */
+
+const cvs = document.getElementById('game');
+const ctx = cvs.getContext('2d');
+const W = cvs.width, H = cvs.height;
+
+const WORLD = 6000;          // wrapping world width
+const TSTEP = 40;            // terrain sample step
+const TN = WORLD / TSTEP;    // terrain point count
+const SCAN_H = 86;           // scanner / HUD band height
+const SHIP_MIN_Y = SCAN_H + 18, SHIP_MAX_Y = H - 20;
+
+const wrap  = x => ((x % WORLD) + WORLD) % WORLD;
+const wdx   = (a, b) => { let d = wrap(b - a); if (d > WORLD / 2) d -= WORLD; return d; };
+const rand  = (a, b) => a + Math.random() * (b - a);
+const clamp = (v, a, b) => v < a ? a : v > b ? b : v;
+
+const RAD = { lander:14, mutant:14, bomber:15, pod:13, swarmer:8,  baiter:16 };
+const VAL = { lander:150, mutant:150, bomber:250, pod:1000, swarmer:150, baiter:200 };
+const DOT = { lander:'#39e639', mutant:'#ff4757', bomber:'#4aa8ff', pod:'#d05cff', swarmer:'#ff9f43', baiter:'#7bed9f' };
+
+// ----- state -----
+let state = 'title';   // title | playing | wavedone | paused | over
+let score = 0, hiscore = 0, lives = 3, bombs = 3, wave = 1;
+let waveTime = 0, baiterT = 0, wavedoneT = 0;
+let msg = '', msgT = 0, flashT = 0, shake = 0;
+let nextLife = 10000, planetAlive = true;
+try { hiscore = +localStorage.getItem('defender_hi') || 0; } catch (e) {}
+
+let terrain = [], stars = [], humans = [], enemies = [];
+let pbullets = [], ebullets = [], mines = [], parts = [];
+let camX = 0;
+
+const p = { x: WORLD/2, y: H/2, vx: 0, vy: 0, facing: 1, alive: false, invuln: 0,
+            respawnT: 0, fireCd: 0, teleCd: 0, warpT: 0, thrusting: false, wfx: 0, wfy: 0 };
+
+// ----- audio -----
+let AC = null, muted = false;
+function ac() {
+  if (!AC) AC = new (window.AudioContext || window.webkitAudioContext)();
+  if (AC.state === 'suspended') AC.resume();
+  return AC;
+}
+function tone(f0, f1, dur, type, vol, delay) {
+  if (muted) return;
+  try {
+    const a = ac(), t0 = a.currentTime + (delay || 0);
+    const o = a.createOscillator(), g = a.createGain();
+    o.type = type; o.frequency.setValueAtTime(f0, t0);
+    o.frequency.exponentialRampToValueAtTime(Math.max(1, f1), t0 + dur);
+    g.gain.setValueAtTime(vol, t0);
+    g.gain.exponentialRampToValueAtTime(0.001, t0 + dur);
+    o.connect(g); g.connect(a.destination);
+    o.start(t0); o.stop(t0 + dur + 0.02);
+  } catch (e) {}
+}
+function noiseSfx(dur, vol) {
+  if (muted) return;
+  try {
+    const a = ac(), n = Math.floor(a.sampleRate * dur);
+    const buf = a.createBuffer(1, n, a.sampleRate), d = buf.getChannelData(0);
+    for (let i = 0; i < n; i++) d[i] = (Math.random() * 2 - 1) * (1 - i / n);
+    const s = a.createBufferSource(), g = a.createGain();
+    s.buffer = buf; g.gain.value = vol;
+    s.connect(g); g.connect(a.destination); s.start();
+  } catch (e) {}
+}
+const sfxFire    = () => tone(900, 140, 0.09, 'sawtooth', 0.10);
+const sfxEShot   = () => tone(300, 180, 0.10, 'square', 0.05);
+const sfxExpl    = () => { noiseSfx(0.22, 0.22); tone(240, 40, 0.2, 'sawtooth', 0.12); };
+const sfxBigExpl = () => { noiseSfx(0.5, 0.35); tone(180, 30, 0.45, 'sawtooth', 0.2); };
+const sfxBomb    = () => { noiseSfx(0.6, 0.4); tone(80, 30, 0.5, 'square', 0.2); };
+const sfxWarpOut = () => tone(1600, 120, 0.35, 'sine', 0.2);
+const sfxWarpIn  = () => tone(120, 1600, 0.3, 'sine', 0.2);
+const sfxCatch   = () => { tone(500, 1000, 0.08, 'square', 0.12); tone(1000, 1500, 0.08, 'square', 0.12, 0.08); };
+const sfxDeposit = () => { tone(600, 900, 0.1, 'square', 0.12); tone(900, 1400, 0.12, 'square', 0.12, 0.1); };
+const sfxHumDie  = () => tone(400, 60, 0.4, 'triangle', 0.15);
+const sfxExtra   = () => { tone(500, 500, 0.09, 'square', 0.12); tone(700, 700, 0.09, 'square', 0.12, 0.1); tone(1000, 1000, 0.14, 'square', 0.12, 0.2); };
+
+// ----- world gen -----
+function genTerrain() {
+  terrain = [];
+  const base = H - 70;
+  const r1 = rand(0, 6.283), r2 = rand(0, 6.283), r3 = rand(0, 6.283);
+  for (let i = 0; i < TN; i++) {
+    const t = i / TN * Math.PI * 2;
+    let y = base + Math.sin(t * 3 + r1) * 34 + Math.sin(t * 8 + r2) * 22
+                 + Math.sin(t * 17 + r3) * 12 + Math.sin(t * 29) * 6;
+    terrain.push(clamp(y, SCAN_H + 250, H - 26));
+  }
+}
+function terrainY(x) {
+  const fx = ((x / TSTEP) % TN + TN) % TN;
+  const i = Math.floor(fx), f = fx - i;
+  return terrain[i] * (1 - f) + terrain[(i + 1) % TN] * f;
+}
+function genStars() {
+  stars = [];
+  for (let i = 0; i < 150; i++)
+    stars.push({ x: rand(0, WORLD), y: rand(SCAN_H + 6, H - 40),
+                 p: Math.random() < 0.5 ? 0.35 : 0.65, s: Math.random() < 0.2 ? 2 : 1 });
+}
+function spawnHuman() {
+  const x = rand(0, WORLD);
+  humans.push({ x, y: terrainY(x) - 8, state: 'ground', dir: Math.random() < 0.5 ? -1 : 1,
+                vy: 0, fallStart: 0, carrier: null });
+}
+
+// ----- spawning -----
+function spawnEnemy(type, x, y) {
+  if (x === undefined) x = wrap(p.x + rand(0.15, 0.85) * WORLD);
+  if (y === undefined) y = rand(SCAN_H + 40, SCAN_H + 220);
+  const e = { type, x, y, vx: rand(-45, 45), vy: 0, t: rand(0, 10),
+              fireT: rand(1, 3), state: 'patrol', target: null, baseY: y, dropT: rand(0.5, 1.5) };
+  if (type === 'bomber') e.vx = (Math.random() < 0.5 ? -1 : 1) * rand(55, 85);
+  if (type === 'swarmer') e.vx = rand(-220, 220);
+  enemies.push(e);
+  return e;
+}
+function spawnWave() {
+  waveTime = 0; baiterT = 0;
+  const nL = Math.min(4 + wave * 2, 15);
+  for (let i = 0; i < nL; i++) spawnEnemy(planetAlive ? 'lander' : 'mutant');
+  const nP = wave >= 2 ? Math.min(wave - 1, 4) : 0;
+  for (let i = 0; i < nP; i++) spawnEnemy('pod');
+  const nB = wave >= 3 ? Math.min(wave - 2, 3) : 0;
+  for (let i = 0; i < nB; i++) spawnEnemy('bomber');
+}
+
+function startGame() {
+  score = 0; lives = 3; bombs = 3; wave = 1; nextLife = 10000; planetAlive = true;
+  genTerrain(); genStars();
+  humans = []; for (let i = 0; i < 10; i++) spawnHuman();
+  enemies = []; pbullets = []; ebullets = []; mines = []; parts = [];
+  p.x = WORLD / 2; p.y = H / 2; p.vx = 0; p.vy = 0; p.facing = 1;
+  p.alive = true; p.invuln = 3; p.teleCd = 0; p.warpT = 0; p.respawnT = 0;
+  camX = wrap(p.x + p.facing * 170 - W / 2);
+  spawnWave();
+  state = 'playing';
+  setMsg('WAVE 1', 2);
+}
+
+// ----- helpers -----
+function setMsg(t, d) { msg = t; msgT = d; }
+function addScore(n) { score += n; }
+function popParts(x, y, color, n) {
+  for (let i = 0; i < n; i++) {
+    const life = rand(0.3, 0.85);
+    parts.push({ x, y, vx: rand(-190, 190), vy: rand(-190, 190),
+                 life, max: life, color, size: rand(1.5, 3.5) });
+  }
+}
+function sxOf(x) { let d = wrap(x - camX); if (d > WORLD / 2) d -= WORLD; return d; }
+
+// ----- player actions -----
+function fire() {
+  if (pbullets.length >= 5) return;
+  p.fireCd = 0.15;
+  pbullets.push({ x: wrap(p.x + p.facing * 18), y: p.y, vx: p.facing * 1050 + p.vx, life: 0.85 });
+  sfxFire();
+}
+function smartBomb() {
+  if (!p.alive || bombs <= 0 || p.warpT > 0) return;
+  bombs--; flashT = 0.18; shake = 0.3; sfxBomb();
+  for (let i = enemies.length - 1; i >= 0; i--) {
+    const sx = sxOf(enemies[i].x);
+    if (sx > -30 && sx < W + 30) killEnemy(i);
+  }
+  for (let i = ebullets.length - 1; i >= 0; i--) {
+    const sx = sxOf(ebullets[i].x);
+    if (sx > -30 && sx < W + 30) ebullets.splice(i, 1);
+  }
+  for (let i = mines.length - 1; i >= 0; i--) {
+    const sx = sxOf(mines[i].x);
+    if (sx > -30 && sx < W + 30) mines.splice(i, 1);
+  }
+}
+// --- HYPERSPACE TELEPORT ---
+function hyperspace() {
+  if (!p.alive || p.warpT > 0 || p.teleCd > 0) return;
+  p.teleCd = 3; p.warpT = 0.5;
+  p.wfx = p.x; p.wfy = p.y;
+  popParts(p.x, p.y, '#8ff', 26);
+  sfxWarpOut();
+  // passengers can't survive the warp - they bail out
+  humans.forEach(h => { if (h.state === 'ship') { h.state = 'falling'; h.fallStart = h.y; h.vy = 0; } });
+}
+function materialize() {
+  p.warpT = 0;
+  p.x = wrap(rand(0, WORLD));
+  p.y = rand(SHIP_MIN_Y + 30, SHIP_MAX_Y - 60);
+  p.vx = 0; p.vy = 0;
+  camX = wrap(p.x + p.facing * 170 - W / 2);
+  popParts(p.x, p.y, '#8ff', 26);
+  flashT = Math.max(flashT, 0.08);
+  sfxWarpIn();
+  if (Math.random() < 0.07) {           // classic hyperspace risk
+    setMsg('WARP MALFUNCTION!', 1.6);
+    killPlayer(true);
+  } else {
+    p.invuln = 2;
+  }
+}
+function killPlayer(force) {
+  if (!p.alive) return;
+  if (!force && (p.invuln > 0 || p.warpT > 0)) return;
+  p.alive = false;
+  popParts(p.x, p.y, '#fff', 28); popParts(p.x, p.y, '#ff8c00', 24);
+  shake = 0.45; flashT = 0.12; sfxBigExpl();
+  humans.forEach(h => { if (h.state === 'ship') { h.state = 'falling'; h.fallStart = h.y; h.vy = 0; } });
+  lives--;
+  if (lives <= 0) {
+    state = 'over';
+    try { if (score > hiscore) { hiscore = score; localStorage.setItem('defender_hi', hiscore); } } catch (e) {}
+  } else {
+    p.respawnT = 2.2;
+  }
+}
+function killEnemy(idx) {
+  const e = enemies[idx];
+  addScore(VAL[e.type]);
+  popParts(e.x, e.y, DOT[e.type], 14);
+  sfxExpl();
+  if (e.type === 'lander') {
+    humans.forEach(h => {
+      if (h.state === 'carried' && h.carrier === e) {
+        h.state = 'falling'; h.fallStart = h.y; h.vy = 0; h.carrier = null;
+      }
+    });
+  }
+  enemies.splice(idx, 1);
+  if (e.type === 'pod') {
+    const n = 3 + Math.floor(Math.random() * 2);
+    for (let i = 0; i < n; i++)
+      spawnEnemy('swarmer', wrap(e.x + rand(-25, 25)), clamp(e.y + rand(-25, 25), SCAN_H + 16, H - 30));
+  }
+}
+
+// ----- updates -----
+function updatePlayer(dt) {
+  if (p.teleCd > 0) p.teleCd -= dt;
+  if (p.invuln > 0) p.invuln -= dt;
+  if (p.fireCd > 0) p.fireCd -= dt;
+  if (p.warpT > 0) {
+    p.warpT -= dt;
+    if (p.warpT <= 0) materialize();
+    return;
+  }
+  if (!p.alive) {
+    p.respawnT -= dt;
+    if (p.respawnT <= 0 && lives > 0) {
+      p.alive = true; p.y = H / 2; p.vx = 0; p.vy = 0; p.invuln = 3;
+    }
+    return;
+  }
+  const L = keys.ArrowLeft || keys.KeyA, R = keys.ArrowRight || keys.KeyD;
+  const U = keys.ArrowUp || keys.KeyW,  D = keys.ArrowDown || keys.KeyS;
+  p.thrusting = false;
+  if (L && !R) { p.vx -= 700 * dt; p.facing = -1; p.thrusting = true; }
+  if (R && !L) { p.vx += 700 * dt; p.facing = 1;  p.thrusting = true; }
+  p.vx *= Math.pow(p.thrusting ? 0.8 : 0.35, dt);
+  p.vx = clamp(p.vx, -520, 520);
+  let ty = 0;
+  if (U && !D) ty = -300;
+  if (D && !U) ty = 300;
+  p.vy += (ty - p.vy) * Math.min(1, dt * 8);
+  p.x = wrap(p.x + p.vx * dt);
+  p.y = clamp(p.y + p.vy * dt, SHIP_MIN_Y, SHIP_MAX_Y);
+  if (keys.Space && p.fireCd <= 0) fire();
+  // deposit rescued humanoids when flying low
+  if (p.y > terrainY(p.x) - 36) {
+    humans.forEach(h => {
+      if (h.state === 'ship') {
+        h.state = 'ground'; h.x = p.x; h.y = terrainY(p.x) - 8;
+        addScore(500); sfxDeposit(); popParts(h.x, h.y, '#e08cff', 8);
+      }
+    });
+  }
+}
+
+function updateHumans(dt) {
+  for (let i = humans.length - 1; i >= 0; i--) {
+    const h = humans[i];
+    if (h.state === 'ground') {
+      h.x = wrap(h.x + h.dir * 9 * dt);
+      h.y = terrainY(h.x) - 8;
+      if (Math.random() < dt * 0.2) h.dir *= -1;
+    } else if (h.state === 'falling') {
+      h.vy = Math.min(h.vy + 140 * dt, 170);
+      h.y += h.vy * dt;
+      if (p.alive && p.warpT <= 0 && Math.abs(wdx(h.x, p.x)) < 18 && Math.abs(h.y - p.y) < 20) {
+        h.state = 'ship'; addScore(500); sfxCatch();
+        popParts(h.x, h.y, '#fff', 6);
+      } else {
+        const gy = terrainY(h.x) - 8;
+        if (h.y >= gy) {
+          if (h.y - h.fallStart > 230) {
+            popParts(h.x, gy, '#e08cff', 10);
+            humans.splice(i, 1);
+            sfxHumDie();
+          } else {
+            h.state = 'ground'; h.y = gy; addScore(250);
+          }
+        }
+      }
+    } else if (h.state === 'ship') {
+      h.x = p.x; h.y = p.y + 16;
+      if (!p.alive) { h.state = 'falling'; h.fallStart = h.y; h.vy = 0; }
+    }
+    // 'carried' is driven by its lander
+  }
+  if (planetAlive && humans.length === 0) {
+    planetAlive = false;
+    setMsg('ALL HUMANOIDS LOST!', 3);
+    flashT = 0.3; shake = 0.6; sfxBigExpl();
+    enemies.forEach(e => { if (e.type === 'lander') { e.type = 'mutant'; e.target = null; } });
+  }
+}
+
+function maybeFire(e, range, lo, hi, spd) {
+  if (e.fireT > 0) return;
+  if (!p.alive || p.warpT > 0) { e.fireT = 0.5; return; }
+  const dx = wdx(e.x, p.x), dy = p.y - e.y, d = Math.hypot(dx, dy);
+  if (d < range && d > 1) {
+    const s = spd / d;
+    ebullets.push({ x: e.x, y: e.y, vx: dx * s + rand(-30, 30), vy: dy * s + rand(-30, 30), life: 3.5 });
+    sfxEShot();
+  }
+  e.fireT = rand(lo, hi);
+}
+
+function updateEnemies(dt) {
+  for (let i = enemies.length - 1; i >= 0; i--) {
+    const e = enemies[i];
+    e.t += dt; e.fireT -= dt;
+    switch (e.type) {
+      case 'lander': {
+        if (e.state === 'patrol') {
+          e.x = wrap(e.x + e.vx * dt);
+          e.y = clamp(e.y + Math.sin(e.t * 1.2) * 26 * dt, SCAN_H + 30, H - 160);
+          if (Math.random() < dt * 0.7) {
+            let best = null, bd = 1e9;
+            humans.forEach(h => {
+              if (h.state === 'ground') {
+                const d = Math.abs(wdx(e.x, h.x));
+                if (d < bd) { bd = d; best = h; }
+              }
+            });
+            if (best && bd < 1400) { e.state = 'seek'; e.target = best; }
+          }
+        } else if (e.state === 'seek') {
+          const h = e.target;
+          if (!h || h.state !== 'ground' || humans.indexOf(h) < 0) { e.state = 'patrol'; e.target = null; }
+          else {
+            const dx = wdx(e.x, h.x), dy = (h.y - 16) - e.y;
+            e.x = wrap(e.x + Math.sign(dx) * Math.min(Math.abs(dx), 85 * dt));
+            e.y += Math.sign(dy) * Math.min(Math.abs(dy), 70 * dt);
+            if (Math.abs(dx) < 5 && Math.abs(dy) < 6) {
+              h.state = 'carried'; h.carrier = e; e.state = 'lift';
+            }
+          }
+        } else if (e.state === 'lift') {
+          const h = e.target;
+          if (!h || h.state !== 'carried' || humans.indexOf(h) < 0) { e.state = 'patrol'; e.target = null; }
+          else {
+            e.y -= 38 * dt;
+            h.x = e.x; h.y = e.y + 16;
+            if (e.y < SCAN_H + 26) {
+              humans.splice(humans.indexOf(h), 1);
+              e.type = 'mutant'; e.target = null;
+              popParts(e.x, e.y, '#e08cff', 8);
+              setMsg('HUMANOID LOST - MUTANT!', 1.6);
+              sfxHumDie();
+            }
+          }
+        }
+        maybeFire(e, 620, 1.6, 3.2, 240);
+        break;
+      }
+      case 'mutant': {
+        const dx = wdx(e.x, p.x), dy = p.y - e.y;
+        const mx = 230 + wave * 12;
+        e.vx = clamp(e.vx + Math.sign(dx) * 420 * dt, -mx, mx);
+        e.vy = clamp(e.vy + Math.sign(dy) * 380 * dt, -220, 220);
+        e.x = wrap(e.x + e.vx * dt + (Math.random() - 0.5) * 60 * dt);
+        e.y = clamp(e.y + e.vy * dt + (Math.random() - 0.5) * 60 * dt, SCAN_H + 20, H - 30);
+        maybeFire(e, 700, 0.7, 1.6, 300);
+        break;
+      }
+      case 'bomber': {
+        e.x = wrap(e.x + e.vx * dt);
+        e.y = clamp(e.baseY + Math.sin(e.t * 1.5) * 70, SCAN_H + 20, H - 40);
+        e.dropT -= dt;
+        if (e.dropT <= 0 && Math.abs(wdx(e.x, p.x)) < 700) {
+          mines.push({ x: e.x, y: e.y, life: 10, t: 0 });
+          e.dropT = 1.1;
+        }
+        break;
+      }
+      case 'pod': {
+        e.x = wrap(e.x + e.vx * 0.4 * dt);
+        e.y = clamp(e.baseY + Math.sin(e.t * 0.7) * 40, SCAN_H + 20, H - 60);
+        break;
+      }
+      case 'swarmer': {
+        const dx = wdx(e.x, p.x);
+        e.vx = clamp(e.vx + Math.sign(dx) * 600 * dt, -360, 360);
+        e.x = wrap(e.x + e.vx * dt);
+        e.y = clamp(e.y + ((p.y - e.y) * 1.5 + Math.sin(e.t * 9) * 160) * dt, SCAN_H + 16, H - 24);
+        maybeFire(e, 500, 1.5, 3.5, 280);
+        break;
+      }
+      case 'baiter': {
+        const dx = wdx(e.x, p.x), dy = p.y - e.y;
+        e.vx = clamp(e.vx + Math.sign(dx) * 500 * dt, -560, 560);
+        e.vy = clamp(e.vy + Math.sign(dy) * 300 * dt, -240, 240);
+        e.x = wrap(e.x + e.vx * dt);
+        e.y = clamp(e.y + e.vy * dt, SCAN_H + 18, H - 26);
+        maybeFire(e, 800, 0.8, 1.8, 340);
+        break;
+      }
+    }
+  }
+}
+
+function updateBullets(dt) {
+  for (let i = pbullets.length - 1; i >= 0; i--) {
+    const b = pbullets[i];
+    b.x = wrap(b.x + b.vx * dt); b.life -= dt;
+    if (b.life <= 0) pbullets.splice(i, 1);
+  }
+  for (let i = ebullets.length - 1; i >= 0; i--) {
+    const b = ebullets[i];
+    b.x = wrap(b.x + b.vx * dt); b.y += b.vy * dt; b.life -= dt;
+    if (b.life <= 0 || b.y < SCAN_H || b.y > H) ebullets.splice(i, 1);
+  }
+  for (let i = mines.length - 1; i >= 0; i--) {
+    const m = mines[i];
+    m.life -= dt; m.t += dt;
+    if (m.life <= 0) mines.splice(i, 1);
+  }
+}
+
+function updateParts(dt) {
+  for (let i = parts.length - 1; i >= 0; i--) {
+    const q = parts[i];
+    q.x += q.vx * dt; q.y += q.vy * dt;
+    q.vx *= 0.985; q.vy *= 0.985;
+    q.life -= dt;
+    if (q.life <= 0) parts.splice(i, 1);
+  }
+}
+
+function checkCollisions() {
+  // player bullets vs enemies
+  for (let bi = pbullets.length - 1; bi >= 0; bi--) {
+    const b = pbullets[bi];
+    for (let ei = enemies.length - 1; ei >= 0; ei--) {
+      const e = enemies[ei], r = RAD[e.type];
+      if (Math.abs(wdx(b.x, e.x)) < r + 8 && Math.abs(b.y - e.y) < r) {
+        killEnemy(ei);
+        pbullets.splice(bi, 1);
+        break;
+      }
+    }
+  }
+  // things vs player
+  if (p.alive && p.warpT <= 0 && p.invuln <= 0) {
+    for (let ei = enemies.length - 1; ei >= 0; ei--) {
+      const e = enemies[ei], r = RAD[e.type];
+      if (Math.abs(wdx(e.x, p.x)) < r + 10 && Math.abs(e.y - p.y) < r + 8) {
+        killEnemy(ei);
+        killPlayer();
+        break;
+      }
+    }
+    if (p.alive) {
+      for (let bi = ebullets.length - 1; bi >= 0; bi--) {
+        const b = ebullets[bi];
+        if (Math.abs(wdx(b.x, p.x)) < 11 && Math.abs(b.y - p.y) < 10) {
+          ebullets.splice(bi, 1);
+          killPlayer();
+          break;
+        }
+      }
+    }
+    if (p.alive) {
+      for (let mi = mines.length - 1; mi >= 0; mi--) {
+        const m = mines[mi];
+        if (Math.abs(wdx(m.x, p.x)) < 13 && Math.abs(m.y - p.y) < 12) {
+          mines.splice(mi, 1);
+          killPlayer();
+          break;
+        }
+      }
+    }
+  }
+}
+
+function update(dt) {
+  if (state === 'title' || state === 'paused') return;
+  if (flashT > 0) flashT -= dt;
+  if (shake > 0) shake -= dt;
+  if (msgT > 0) msgT -= dt;
+  updateParts(dt);
+  if (state === 'over') return;
+
+  waveTime += dt;
+  updatePlayer(dt);
+  updateHumans(dt);
+  updateEnemies(dt);
+  updateBullets(dt);
+  checkCollisions();
+
+  // baiters punish slow play
+  if (state === 'playing' && waveTime > 40) {
+    baiterT -= dt;
+    if (baiterT <= 0) { spawnEnemy('baiter'); baiterT = 12; }
+  }
+
+  // wave clear
+  if (state === 'playing') {
+    let blocking = 0;
+    for (const e of enemies) if (e.type !== 'baiter') blocking++;
+    if (blocking === 0) {
+      state = 'wavedone';
+      wavedoneT = 2.6;
+      const bonus = humans.length * 100 * Math.min(wave, 5);
+      addScore(bonus);
+      setMsg('WAVE ' + wave + ' CLEARED   BONUS ' + bonus, 2.6);
+    }
+  } else if (state === 'wavedone') {
+    wavedoneT -= dt;
+    if (wavedoneT <= 0) {
+      wave++;
+      enemies = []; ebullets = []; mines = [];
+      if (wave % 4 === 1) {
+        planetAlive = true;
+        while (humans.length < 10) spawnHuman();
+        setMsg('WAVE ' + wave + ' - PLANET RESTORED', 2.5);
+      } else {
+        setMsg('WAVE ' + wave, 2);
+      }
+      spawnWave();
+      state = 'playing';
+    }
+  }
+
+  // extra ship + bomb every 10000
+  while (score >= nextLife) {
+    lives++; bombs++; nextLife += 10000;
+    setMsg('EXTRA SHIP + BOMB!', 1.5);
+    sfxExtra();
+  }
+
+  // camera follows with a lead in the facing direction
+  const target = wrap(p.x + p.facing * 170 - W / 2);
+  camX = wrap(camX + wdx(camX, target) * Math.min(1, dt * 3.5));
+}
+
+// ----- rendering -----
+function drawStars() {
+  ctx.fillStyle = '#9db4d4';
+  for (const st of stars) {
+    const xs = ((st.x - camX * st.p) % W + W) % W;
+    ctx.globalAlpha = st.s === 2 ? 0.9 : 0.5;
+    ctx.fillRect(xs, st.y, st.s, st.s);
+  }
+  ctx.globalAlpha = 1;
+}
+function drawTerrain() {
+  ctx.strokeStyle = planetAlive ? '#c8641e' : '#5a2020';
+  ctx.lineWidth = 2;
+  ctx.beginPath();
+  const start = Math.floor(camX / TSTEP) - 1;
+  const end = start + Math.ceil(W / TSTEP) + 2;
+  for (let i = start; i <= end; i++) {
+    const x = i * TSTEP - camX;
+    const y = terrain[((i % TN) + TN) % TN];
+    if (i === start) ctx.moveTo(x, y); else ctx.lineTo(x, y);
+  }
+  ctx.stroke();
+  ctx.lineWidth = 1;
+}
+function drawHumans() {
+  for (const h of humans) {
+    const sx = sxOf(h.x);
+    if (sx < -20 || sx > W + 20) continue;
+    ctx.fillStyle = '#f2c4ff';
+    ctx.fillRect(sx - 2, h.y - 8, 4, 4);
+    ctx.fillStyle = '#c26cf2';
+    ctx.fillRect(sx - 2, h.y - 4, 4, 7);
+    ctx.fillRect(sx - 4, h.y - 3, 2, 4);
+    ctx.fillRect(sx + 2, h.y - 3, 2, 4);
+    ctx.fillRect(sx - 2, h.y + 3, 2, 4);
+    ctx.fillRect(sx + 1, h.y + 3, 2, 4);
+  }
+}
+function drawEnemies() {
+  for (const e of enemies) {
+    const sx = sxOf(e.x);
+    if (sx < -30 || sx > W + 30) continue;
+    const y = e.y;
+    switch (e.type) {
+      case 'lander': {
+        ctx.fillStyle = '#39e639';
+        ctx.fillRect(sx - 8, y - 1, 16, 6);
+        ctx.fillRect(sx - 5, y - 7, 10, 6);
+        ctx.fillRect(sx - 9, y + 5, 2, 5);
+        ctx.fillRect(sx + 7, y + 5, 2, 5);
+        ctx.fillRect(sx - 1, y + 5, 2, 6);
+        ctx.fillStyle = '#ffe135';
+        ctx.fillRect(sx - 2, y - 5, 4, 3);
+        break;
+      }
+      case 'mutant': {
+        const j = rand(-1.5, 1.5);
+        ctx.fillStyle = '#ff4757';
+        ctx.fillRect(sx - 8 + j, y - 1, 16, 6);
+        ctx.fillStyle = '#c26cf2';
+        ctx.fillRect(sx - 5 - j, y - 7, 10, 6);
+        ctx.fillRect(sx - 9, y + 5, 2, 5);
+        ctx.fillRect(sx + 7, y + 5, 2, 5);
+        ctx.fillStyle = '#fff';
+        ctx.fillRect(sx - 2 + j, y - 5, 4, 3);
+        break;
+      }
+      case 'bomber': {
+        ctx.strokeStyle = '#4aa8ff';
+        ctx.lineWidth = 2;
+        for (let k = -1; k <= 1; k++) {
+          const cx = sx + k * 3, cy = y + k * 3;
+          ctx.beginPath();
+          ctx.moveTo(cx, cy - 9); ctx.lineTo(cx + 9, cy);
+          ctx.lineTo(cx, cy + 9); ctx.lineTo(cx - 9, cy);
+          ctx.closePath(); ctx.stroke();
+        }
+        ctx.lineWidth = 1;
+        break;
+      }
+      case 'pod': {
+        ctx.strokeStyle = '#d05cff';
+        ctx.lineWidth = 2.5;
+        ctx.beginPath(); ctx.arc(sx, y, 10, 0, 6.283); ctx.stroke();
+        ctx.fillStyle = '#fff';
+        ctx.beginPath(); ctx.arc(sx, y, 3, 0, 6.283); ctx.fill();
+        ctx.lineWidth = 1;
+        break;
+      }
+      case 'swarmer': {
+        ctx.fillStyle = '#ff9f43';
+        ctx.beginPath(); ctx.arc(sx, y, 5, 0, 6.283); ctx.fill();
+        ctx.fillStyle = '#ff4757';
+        ctx.beginPath(); ctx.arc(sx, y, 2.5, 0, 6.283); ctx.fill();
+        break;
+      }
+      case 'baiter': {
+        ctx.fillStyle = '#7bed9f';
+        ctx.beginPath(); ctx.ellipse(sx, y, 15, 5, 0, 0, 6.283); ctx.fill();
+        ctx.fillStyle = '#2ed573';
+        ctx.beginPath(); ctx.ellipse(sx, y - 3, 7, 4, 0, 0, 6.283); ctx.fill();
+        break;
+      }
+    }
+  }
+}
+function drawMines() {
+  for (const m of mines) {
+    const sx = sxOf(m.x);
+    if (sx < -10 || sx > W + 10) continue;
+    if (Math.floor(m.t * 8) % 2 === 0) {
+      ctx.fillStyle = m.life < 2 ? '#666' : '#ddd';
+      ctx.fillRect(sx - 1, m.y - 5, 2, 10);
+      ctx.fillRect(sx - 5, m.y - 1, 10, 2);
+    }
+  }
+}
+function drawBullets() {
+  for (const b of pbullets) {
+    const sx = sxOf(b.x);
+    if (sx < -60 || sx > W + 60) continue;
+    const d = Math.sign(b.vx) || 1;
+    ctx.fillStyle = 'rgba(255,80,80,0.7)';
+    ctx.fillRect(d > 0 ? sx - 34 : sx, b.y - 0.5, 34, 1);
+    ctx.fillStyle = '#fff';
+    ctx.fillRect(d > 0 ? sx - 12 : sx, b.y - 1, 12, 2);
+  }
+  for (const b of ebullets) {
+    const sx = sxOf(b.x);
+    if (sx < -10 || sx > W + 10) continue;
+    ctx.fillStyle = Math.floor(performance.now() / 60) % 2 ? '#fff' : '#ff6b6b';
+    ctx.fillRect(sx - 2, b.y - 2, 4, 4);
+  }
+}
+function drawShipShape(x, y, f, thrust, scale) {
+  ctx.save();
+  ctx.translate(x, y);
+  ctx.scale(f * scale, scale);
+  if (thrust) {
+    ctx.fillStyle = 'rgba(255,' + (150 + Math.random() * 100 | 0) + ',0,0.9)';
+    ctx.beginPath();
+    ctx.moveTo(-10, 0);
+    ctx.lineTo(-18 - Math.random() * 12, -3);
+    ctx.lineTo(-14 - Math.random() * 8, 3);
+    ctx.closePath(); ctx.fill();
+  }
+  ctx.fillStyle = '#fff';
+  ctx.beginPath();
+  ctx.moveTo(16, 0); ctx.lineTo(-4, -6); ctx.lineTo(-10, -3);
+  ctx.lineTo(-10, 3); ctx.lineTo(-4, 6);
+  ctx.closePath(); ctx.fill();
+  ctx.fillStyle = '#ff6b35';
+  ctx.fillRect(-10, -2, 7, 4);
+  ctx.fillStyle = '#4aa8ff';
+  ctx.fillRect(2, -2, 7, 2);
+  ctx.restore();
+}
+function drawPlayer() {
+  if (p.warpT > 0) {
+    // collapsing warp rings at departure point
+    const sx = sxOf(p.wfx);
+    const r = Math.max(2, p.warpT * 2 * 90);
+    ctx.strokeStyle = 'rgba(140,255,255,' + (p.warpT * 1.6).toFixed(2) + ')';
+    ctx.lineWidth = 2;
+    ctx.beginPath(); ctx.arc(sx, p.wfy, r, 0, 6.283); ctx.stroke();
+    ctx.beginPath(); ctx.arc(sx, p.wfy, r * 0.55, 0, 6.283); ctx.stroke();
+    ctx.lineWidth = 1;
+    return;
+  }
+  if (!p.alive) return;
+  if (p.invuln > 0 && Math.floor(performance.now() / 90) % 2 === 0) return;
+  drawShipShape(sxOf(p.x), p.y, p.facing, p.thrusting, 1);
+}
+function drawParts() {
+  for (const q of parts) {
+    const sx = sxOf(q.x);
+    if (sx < -20 || sx > W + 20) continue;
+    ctx.globalAlpha = Math.max(0, q.life / q.max);
+    ctx.fillStyle = q.color;
+    ctx.fillRect(sx - q.size / 2, q.y - q.size / 2, q.size, q.size);
+  }
+  ctx.globalAlpha = 1;
+}
+
+function drawHUD() {
+  // band background + separator
+  ctx.fillStyle = '#000';
+  ctx.fillRect(0, 0, W, SCAN_H);
+  ctx.strokeStyle = '#3742fa';
+  ctx.lineWidth = 2;
+  ctx.beginPath(); ctx.moveTo(0, SCAN_H - 1); ctx.lineTo(W, SCAN_H - 1); ctx.stroke();
+  ctx.lineWidth = 1;
+
+  // scanner box
+  const bx = 250, bw = 460, by = 6, bh = SCAN_H - 16;
+  ctx.strokeStyle = '#5352ed';
+  ctx.strokeRect(bx, by, bw, bh);
+  const scanX = x => bx + bw / 2 + (wdx(p.x, x) / WORLD) * bw;
+  const scanY = y => by + clamp((y - SCAN_H) / (H - SCAN_H), 0, 1) * (bh - 2);
+  // terrain
+  ctx.fillStyle = planetAlive ? 'rgba(200,100,30,0.8)' : 'rgba(90,32,32,0.8)';
+  for (let i = 0; i < TN; i += 2) {
+    const mx = scanX(i * TSTEP);
+    if (mx > bx + 1 && mx < bx + bw - 1) ctx.fillRect(mx, scanY(terrain[i]), 1.5, 1.5);
+  }
+  // entities
+  for (const h of humans) {
+    const mx = scanX(h.x);
+    if (mx > bx && mx < bx + bw) { ctx.fillStyle = '#e08cff'; ctx.fillRect(mx - 1, scanY(h.y) - 1, 2, 2); }
+  }
+  for (const e of enemies) {
+    const mx = scanX(e.x);
+    if (mx > bx && mx < bx + bw) { ctx.fillStyle = DOT[e.type]; ctx.fillRect(mx - 1.5, scanY(e.y) - 1.5, 3, 3); }
+  }
+  if (p.alive && p.warpT <= 0) {
+    ctx.fillStyle = '#fff';
+    ctx.fillRect(scanX(p.x) - 2, scanY(p.y) - 2, 4, 4);
+  }
+  // view window indicator
+  const vw = bw * (W / WORLD);
+  const vc = scanX(wrap(camX + W / 2));
+  ctx.strokeStyle = 'rgba(255,255,255,0.45)';
+  ctx.strokeRect(vc - vw / 2, by, vw, bh);
+
+  // left: score / lives / bombs
+  ctx.fillStyle = '#fff';
+  ctx.font = 'bold 24px "Courier New",monospace';
+  ctx.textAlign = 'left';
+  ctx.fillText(String(score).padStart(7, '0'), 12, 30);
+  ctx.font = '11px "Courier New",monospace';
+  ctx.fillStyle = '#8395a7';
+  ctx.fillText('HI ' + String(Math.max(hiscore, score)).padStart(7, '0'), 150, 18);
+  for (let i = 0; i < Math.min(lives, 6); i++) drawShipShape(24 + i * 26, 47, 1, false, 0.55);
+  ctx.fillStyle = '#ffd32a';
+  for (let i = 0; i < Math.min(bombs, 8); i++) ctx.fillRect(14 + i * 13, 62, 8, 8);
+  ctx.fillStyle = '#8395a7';
+  ctx.font = '10px "Courier New",monospace';
+  ctx.fillText('BOMBS', 14, 82);
+
+  // right: wave / humans / warp status
+  ctx.font = 'bold 15px "Courier New",monospace';
+  ctx.textAlign = 'left';
+  ctx.fillStyle = '#fff';
+  ctx.fillText('WAVE ' + wave, 728, 22);
+  ctx.fillStyle = '#e08cff';
+  ctx.fillText('HUMANS ' + humans.length, 728, 42);
+  if (p.teleCd > 0) {
+    ctx.fillStyle = '#8395a7';
+    ctx.fillText('WARP ' + p.teleCd.toFixed(1), 728, 62);
+  } else {
+    ctx.fillStyle = Math.floor(performance.now() / 400) % 2 ? '#7bed9f' : '#2ed573';
+    ctx.fillText('WARP READY [T]', 728, 62);
+  }
+  ctx.fillStyle = '#576574';
+  ctx.font = '10px "Courier New",monospace';
+  ctx.fillText('B:BOMB  T:TELEPORT  P:PAUSE  M:SOUND', 728, 80);
+}
+
+function centerText(txt, y, size, color) {
+  ctx.font = 'bold ' + size + 'px "Courier New",monospace';
+  ctx.textAlign = 'center';
+  ctx.fillStyle = color;
+  ctx.fillText(txt, W / 2, y);
+  ctx.textAlign = 'left';
+}
+
+function drawTitle() {
+  ctx.fillStyle = 'rgba(0,0,10,0.72)';
+  ctx.fillRect(0, SCAN_H, W, H - SCAN_H);
+  centerText('D E F E N D E R', 230, 62, '#ff4757');
+  centerText('D E F E N D E R', 227, 62, '#ffd32a');
+  centerText('DEFEND THE HUMANOIDS', 275, 18, '#e08cff');
+  const c = [
+    ['ARROWS / WASD', 'FLY'],
+    ['SPACE', 'FIRE LASER'],
+    ['B', 'SMART BOMB'],
+    ['T', 'HYPERSPACE TELEPORT (RISKY!)'],
+    ['M / P', 'SOUND / PAUSE']
+  ];
+  ctx.font = '16px "Courier New",monospace';
+  for (let i = 0; i < c.length; i++) {
+    const y = 330 + i * 28;
+    ctx.textAlign = 'right'; ctx.fillStyle = '#7bed9f';
+    ctx.fillText(c[i][0], W / 2 - 16, y);
+    ctx.textAlign = 'left'; ctx.fillStyle = '#c8d6e5';
+    ctx.fillText(c[i][1], W / 2 + 16, y);
+  }
+  if (hiscore > 0) centerText('HIGH SCORE  ' + hiscore, 505, 16, '#8395a7');
+  if (Math.floor(performance.now() / 500) % 2) centerText('PRESS ENTER TO START', 555, 22, '#fff');
+}
+function drawOver() {
+  ctx.fillStyle = 'rgba(10,0,0,0.6)';
+  ctx.fillRect(0, SCAN_H, W, H - SCAN_H);
+  centerText('GAME OVER', 280, 54, '#ff4757');
+  centerText('FINAL SCORE  ' + score, 340, 24, '#fff');
+  if (score >= hiscore && score > 0) centerText('NEW HIGH SCORE!', 380, 20, '#ffd32a');
+  else centerText('HIGH SCORE  ' + hiscore, 380, 18, '#8395a7');
+  if (Math.floor(performance.now() / 500) % 2) centerText('PRESS ENTER TO PLAY AGAIN', 460, 20, '#fff');
+}
+
+function render() {
+  ctx.fillStyle = '#000';
+  ctx.fillRect(0, 0, W, H);
+  ctx.save();
+  ctx.beginPath();
+  ctx.rect(0, SCAN_H, W, H - SCAN_H);
+  ctx.clip();
+  if (shake > 0) ctx.translate(rand(-1, 1) * shake * 14, rand(-1, 1) * shake * 14);
+  drawStars();
+  drawTerrain();
+  drawMines();
+  drawHumans();
+  drawEnemies();
+  drawBullets();
+  drawPlayer();
+  drawParts();
+  ctx.restore();
+  if (flashT > 0) {
+    ctx.fillStyle = 'rgba(255,255,255,' + Math.min(0.75, flashT * 3).toFixed(2) + ')';
+    ctx.fillRect(0, 0, W, H);
+  }
+  drawHUD();
+  if (msgT > 0 && state !== 'title') centerText(msg, 250, 24, '#ffd32a');
+  if (state === 'title') drawTitle();
+  if (state === 'over') drawOver();
+  if (state === 'paused') {
+    ctx.fillStyle = 'rgba(0,0,0,0.55)';
+    ctx.fillRect(0, SCAN_H, W, H - SCAN_H);
+    centerText('PAUSED', 330, 44, '#fff');
+    centerText('PRESS P TO RESUME', 375, 16, '#8395a7');
+  }
+}
+
+// ----- input -----
+const keys = {};
+addEventListener('keydown', e => {
+  if (['ArrowLeft','ArrowRight','ArrowUp','ArrowDown','Space'].indexOf(e.code) >= 0) e.preventDefault();
+  keys[e.code] = true;
+  if (e.repeat) return;
+  try { ac(); } catch (err) {}
+  if (e.code === 'Enter' && (state === 'title' || state === 'over')) startGame();
+  if (e.code === 'KeyM') { muted = !muted; setMsg(muted ? 'SOUND OFF' : 'SOUND ON', 1); }
+  if (e.code === 'KeyP') {
+    if (state === 'playing') state = 'paused';
+    else if (state === 'paused') state = 'playing';
+  }
+  if (state === 'playing' || state === 'wavedone') {
+    if (e.code === 'KeyB') smartBomb();
+    if (e.code === 'KeyT' || e.code === 'KeyH') hyperspace();
+  }
+});
+addEventListener('keyup', e => { keys[e.code] = false; });
+addEventListener('blur', () => { if (state === 'playing') state = 'paused'; });
+
+// ----- boot -----
+genTerrain();
+genStars();
+for (let i = 0; i < 8; i++) spawnHuman();
+
+let last = performance.now();
+function frame(t) {
+  const dt = Math.min(0.033, (t - last) / 1000);
+  last = t;
+  update(dt);
+  render();
+  requestAnimationFrame(frame);
+}
+requestAnimationFrame(frame);
+</script>
+</body>
+</html>
